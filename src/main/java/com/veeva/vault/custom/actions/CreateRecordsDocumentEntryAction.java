@@ -9,9 +9,11 @@ import com.veeva.vault.sdk.api.data.Record;
 import com.veeva.vault.sdk.api.data.RecordBatchSaveRequest;
 import com.veeva.vault.sdk.api.data.RecordService;
 import com.veeva.vault.sdk.api.document.*;
-import com.veeva.vault.sdk.api.notification.NotificationParameters;
+import com.veeva.vault.sdk.api.notification.NotificationQueueMessage;
+import com.veeva.vault.sdk.api.notification.NotificationQueueRequest;
 import com.veeva.vault.sdk.api.notification.NotificationService;
-import com.veeva.vault.sdk.api.notification.NotificationTemplate;
+import com.veeva.vault.sdk.api.token.TokenRequest;
+import com.veeva.vault.sdk.api.token.TokenService;
 
 import java.time.Instant;
 import java.util.List;
@@ -39,6 +41,7 @@ public class CreateRecordsDocumentEntryAction implements DocumentAction {
     	RecordService recordService = ServiceLocator.locate(RecordService.class);
     	DocumentService docService = ServiceLocator.locate((DocumentService.class));
     	NotificationService notificationService = ServiceLocator.locate(NotificationService.class);
+    	TokenService tokenService = ServiceLocator.locate(TokenService.class);
 
     	DocumentVersion docVersion = documentActionContext.getDocumentVersions().get(0);
 
@@ -78,26 +81,56 @@ public class CreateRecordsDocumentEntryAction implements DocumentAction {
 
         		docVersion.setValue("title__v", "vSDK Document Task: " + positionalRecordId.getRecordId());
 
-	            //NotificationParameters - sets the user who will be receiving the notification.
-	            NotificationParameters notificationParameters = notificationService.newNotificationParameters();
 	    		notificationUsers.add(requestContext.getInitiatingUserId());
-	            notificationParameters.setRecipientsByUsers(notificationUsers);
-	            notificationParameters.setSenderId(requestContext.getInitiatingUserId());
 
-	            //NotificationTemplate - grabs the Notification template that will be used and
-	            //sets a custom token to link the new record Id to the notification.
-	            NotificationTemplate template = notificationService.newNotificationTemplate()
-	            .setTemplateName("vsdk_object_notification_template__c")
-	            .setTokenValue("objectRecordName", positionalRecordId.getRecordId());
+	            //TokenRequest - supplies the custom token value to resolve in the notification template.
+	            //NOTE: confirm "Custom.objectRecordName" matches the token name configured on the
+	            //vsdk_object_notification_template__c template in Vault (the old deprecated API did not
+	            //require the "Custom." prefix).
+	            TokenRequest tokenRequest = tokenService.newTokenRequestBuilder()
+	                .withValue("Custom.objectRecordName", positionalRecordId.getRecordId())
+	                .build();
 
-	            //Sends the Notification to the recipient once the document action has successfully completed.
-	            notificationService.send(notificationParameters, template);
+	            //NotificationQueueMessage - grabs the Notification template that will be used and
+	            //supplies the token request to link the new record Id to the notification.
+	            NotificationQueueMessage message = notificationService.newNotificationQueueMessageBuilder()
+	                .withTemplateName("vsdk_object_notification_template__c")
+	                .withTokenRequest(tokenRequest)
+	                .build();
+
+	            //NotificationQueueRequest - sets the recipients, sender, and message, then queues the notification.
+	            NotificationQueueRequest request = notificationService.newNotificationQueueRequestBuilder()
+	                .withRecipientsByUsers(notificationUsers)
+	                .withSenderId(requestContext.getInitiatingUserId())
+	                .withNotificationQueueMessage(message)
+	                .build();
+
+	            //Queues the Notification to the recipient once the document action has successfully completed.
+	            notificationService.queueNotification(request)
+	                .onError(error -> {
+	                    throw new RollbackException("OPERATION_NOT_ALLOWED", "Failed to queue notification: "
+	                            + error.getErrorType());
+	                })
+	                .execute();
         	});
 		  })
         .execute();
 
     	docVersionList.add(docVersion);
-    	docService.saveDocumentVersions(docVersionList);
+
+    	//saveDocumentVersions is deprecated as of 26R1.1; use batchUpdateDocumentVersions instead.
+    	DocumentVersionBatchUpdateRequest updateRequest = docService.newDocumentVersionBatchUpdateRequestBuilder()
+    	    .withDocumentVersions(docVersionList)
+    	    .build();
+
+    	docService.batchUpdateDocumentVersions(updateRequest)
+    	    .onErrors(batchOperationErrors -> {
+    	        batchOperationErrors.stream().findFirst().ifPresent(error -> {
+    	            throw new RollbackException("OPERATION_NOT_ALLOWED", "Failed to update document task title: "
+    	                    + error.getError().getMessage());
+    	        });
+    	    })
+    	    .execute();
     }
 
 	public boolean isExecutable(DocumentActionContext documentActionContext) {

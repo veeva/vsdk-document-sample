@@ -87,7 +87,20 @@ public class ChangeFieldsDocumentUserAction implements DocumentAction {
 
     	docVersion.setValue("vsdk_external_id__c", parentExternalId);
     	docVersionList.add(docVersion);
-    	docService.saveDocumentVersions(docVersionList);
+
+    	//saveDocumentVersions is deprecated as of 26R1.1; use batchUpdateDocumentVersions instead.
+    	DocumentVersionBatchUpdateRequest updateRequest = docService.newDocumentVersionBatchUpdateRequestBuilder()
+    	    .withDocumentVersions(docVersionList)
+    	    .build();
+
+    	docService.batchUpdateDocumentVersions(updateRequest)
+    	    .onErrors(batchOperationErrors -> {
+    	        batchOperationErrors.stream().findFirst().ifPresent(error -> {
+    	            throw new RollbackException("OPERATION_NOT_ALLOWED", "Failed to update related documents: "
+    	                    + error.getError().getMessage());
+    	        });
+    	    })
+    	    .execute();
     }
 
 	public boolean isExecutable(DocumentActionContext documentActionContext) {
